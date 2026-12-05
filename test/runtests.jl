@@ -374,6 +374,31 @@ using Statistics
         drefit = refitstable(dhat, data)
         @test sum(logpdf_fft(drefit, data)) >= fit.loglike - 1.0
 
+        # likelihood engine: :auto keeps the exact quadrature for short samples
+        # and takes the FFT pdf once the sample is long enough for it to be
+        # cheaper; both reach the same optimum well within statistical error
+        short = data[1:300]
+        fs = fitmlestable(short)
+        @test fs.likelihood === :batch
+        @test fs.params == fitmlestable(short; likelihood = :batch).params
+        long = rand(Xoshiro(11), AlphaStable(0.0, 1.7, 0.2, 0.01), 6000)
+        fl = fitmlestable(long)
+        @test fl.likelihood === :fft
+        @test fl.params == fitmlestable(long; likelihood = :fft).params
+        fb = fitmlestable(long; likelihood = :batch)
+        @test fb.likelihood === :batch
+        @test abs(fl.params[1] - fb.params[1]) / fb.params[4] < 1e-3   # μ in units of σ
+        @test abs(fl.params[2] - fb.params[2]) < 1e-3
+        @test abs(fl.params[3] - fb.params[3]) < 1e-3
+        @test abs(fl.params[4] / fb.params[4] - 1) < 1e-3
+        @test fl.loglike >= fb.loglike - 1e-3   # loglike is the exact value for both
+        @test_throws ArgumentError fitmlestable(long; likelihood = :foo)
+        # the grid size the switch weighs: a power of two within the caps, and
+        # 0 when every point is in the tails (no grid is built)
+        g = Stable.stable_pdf_fft_gridsize(long, 0.0, 1.7, 0.2, 0.01)
+        @test ispow2(g) && 1024 <= g <= 1 << 20
+        @test Stable.stable_pdf_fft_gridsize([1e6, -1e6], 0.0, 1.7, 0.2, 1.0) == 0
+
         @test_throws ArgumentError fitcullstable(ones(100))
         @test_throws ArgumentError fitmlestable(Float64[])
     end

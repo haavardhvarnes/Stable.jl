@@ -35,6 +35,54 @@ end
 stablechar(t::Real, mu::Real, alfa::Real, beta::Real, sigma::Real) =
     stablechar(Float64(t), Float64(mu), Float64(alfa), Float64(beta), Float64(sigma))
 
+# Standardized body window [lower, upper] of stable_pdf_fft: between the two
+# tail-series thresholds. At exactly α = 1 with β ≠ 0, ζ = -β·tan(π/2) ≈ ∓8e15
+# is a floating-point artifact and the (M)-form tail series in (x - ζ) is
+# meaningless, so a fixed window is used with a dedicated tail evaluation.
+function fft_body_bounds(α::Float64, β::Float64)
+    α == 1.0 && β != 0.0 && return -50.0, 50.0
+    n_inf = pdf_series_terms(α, β)
+    ζ = stable_zeta(α, β)
+    return -tail_series_threshold(α, -ζ, n_inf), tail_series_threshold(α, ζ, n_inf)
+end
+
+# FFT grid (n points, steps dx and dt, left edge g_lo) covering the standardized
+# body window [w_lo, w_hi] plus padding against aliasing.
+function fft_grid(α::Float64, β::Float64, w_lo::Float64, w_hi::Float64)
+    # frequency range needed for the cf to decay below ~1e-16, and a grid
+    # step fine enough for ~1e-6 cubic-spline accuracy
+    t_need = (-log(1e-16))^(1 / α)
+    dx_target = min(0.1, pi / t_need)
+    # spatial padding so the periodized tail images stay below ~1e-6
+    c_tail = α * max(tail_cdf_coefficient(α, β), tail_cdf_coefficient(α, -β))
+    pad = clamp((max(c_tail, 1e-4) / 1e-6)^(1 / (1 + α)), 8.0, 4000.0)
+
+    # the 2^20 cap is only reached for α ≲ 0.7; below α ≈ 0.5 even that
+    # grid cannot resolve the cf decay and accuracy degrades (documented)
+    span = (w_hi - w_lo) + 2 * pad
+    n = clamp(nextpow(2, ceil(Int, span / dx_target)), 1024, 1 << 20)
+    return n, span / n, 2 * pi / span, w_lo - pad
+end
+
+# Number of grid points stable_pdf_fft would use for x (0 when every point lies
+# in the tails). Building the grid is pdf_fft's fixed cost, so this is what a
+# caller weighs against length(x) when choosing between pdf_fft and pdf_batch.
+function stable_pdf_fft_gridsize(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
+                                 beta::Real, sigma::Real)
+    μ, α, β, σ = Float64(mu), Float64(alfa), Float64(beta), Float64(sigma)
+    lower, upper = fft_body_bounds(α, β)
+    lo, hi = Inf, -Inf
+    for xi in x
+        s = (Float64(xi) - μ) / σ
+        if lower <= s <= upper
+            lo = min(lo, s)
+            hi = max(hi, s)
+        end
+    end
+    isfinite(lo) || return 0
+    return fft_grid(α, β, lo - 0.5, hi + 0.5)[1]
+end
+
 # Grid design: work on the standardized law, restrict the FFT/spline to the
 # body window between the two tail-series thresholds (points beyond them get
 # the certified series instead of spline extrapolation), size the frequency
@@ -52,17 +100,8 @@ function stable_pdf_fft(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
 
     n_inf = pdf_series_terms(α, β)
     ζ = stable_zeta(α, β)
-    # at exactly α = 1 with β ≠ 0, ζ = -β·tan(π/2) ≈ ∓8e15 is a floating-point
-    # artifact and the (M)-form tail series in (x - ζ) is meaningless; use a
-    # fixed window and a dedicated tail evaluation instead
     alpha_one_skewed = α == 1.0 && β != 0.0
-    if alpha_one_skewed
-        upper = 50.0
-        lower = -50.0
-    else
-        upper = tail_series_threshold(α, ζ, n_inf)
-        lower = -tail_series_threshold(α, -ζ, n_inf)
-    end
+    lower, upper = fft_body_bounds(α, β)
 
     # x-independent tail-series coefficients (as in StableQuadKernel), so a
     # tail point costs one evalpoly instead of ~90 loggamma/sin calls
@@ -93,22 +132,7 @@ function stable_pdf_fft(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
     if !isempty(body_idx)
         w_lo = minimum(body_s) - 0.5
         w_hi = maximum(body_s) + 0.5
-
-        # frequency range needed for the cf to decay below ~1e-16, and a grid
-        # step fine enough for ~1e-6 cubic-spline accuracy
-        t_need = (-log(1e-16))^(1 / α)
-        dx_target = min(0.1, pi / t_need)
-        # spatial padding so the periodized tail images stay below ~1e-6
-        c_tail = α * max(tail_cdf_coefficient(α, β), tail_cdf_coefficient(α, -β))
-        pad = clamp((max(c_tail, 1e-4) / 1e-6)^(1 / (1 + α)), 8.0, 4000.0)
-
-        # the 2^20 cap is only reached for α ≲ 0.7; below α ≈ 0.5 even that
-        # grid cannot resolve the cf decay and accuracy degrades (documented)
-        span = (w_hi - w_lo) + 2 * pad
-        n = clamp(nextpow(2, ceil(Int, span / dx_target)), 1024, 1 << 20)
-        dx = span / n
-        dt = 2 * pi / span
-        g_lo = w_lo - pad
+        n, dx, dt, g_lo = fft_grid(α, β, w_lo, w_hi)
 
         # The density is real, so its cf is Hermitian (φ(-t) = conj φ(t)): sample
         # it on t = k·dt ≥ 0 only and let a complex-to-real FFT supply the

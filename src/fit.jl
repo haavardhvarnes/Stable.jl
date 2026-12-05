@@ -154,42 +154,72 @@ function fitcullstable(x::AbstractVector{<:Real})
     return [mu, alpha, beta, sigma]
 end
 
-# Negative log-likelihood used for MLE, based on the SIMD-batched quadrature
-# kernel (exact to quadrature accuracy — the clamped α ∈ [1.1, 2] region is
-# fully covered by the 86-node rule). Parameters are clamped to the
-# numerically supported region, and |β| is damped near α = 2 where it is
-# barely identifiable.
-function negloglike(p::AbstractVector{<:Real}, data::AbstractVector{Float64})
+# Negative log-likelihood used for MLE. By default it uses the SIMD-batched
+# quadrature kernel (exact to quadrature accuracy — the clamped α ∈ [1.1, 2]
+# region is fully covered by the 86-node rule); with `fft = true` it uses the
+# FFT pdf instead (~1e-6 absolute in the body, exact series tails), which is
+# cheaper for long samples (see fft_likelihood_cheaper). Parameters are
+# clamped to the numerically supported region, and |β| is damped near α = 2
+# where it is barely identifiable.
+function negloglike(p::AbstractVector{<:Real}, data::AbstractVector{Float64},
+                    fft::Bool = false)
     μ = Float64(p[1])
     α = clamp(Float64(p[2]), 1.1, 2.0)
     β = clamp(Float64(p[3]), -1.0, 1.0)
     σ = max(Float64(p[4]), 1e-9)
     beta_penalty = (α > 1.818 && abs(β) > 0.5) ? length(data) * (abs(β) - 0.5)^2 : 0.0
     d = AlphaStable(μ, α, β, σ; check_args = false)
-    # floor each contribution (matching the old FFT objective's √eps pdf floor)
-    # so the objective and its FD gradient stay finite at |β| → 1 trial points,
-    # where light-tail quadrature noise can make logpdf_batch return -Inf
+    # floor each contribution (matching the FFT pdf's √eps floor) so the
+    # objective and its FD gradient stay finite at |β| → 1 trial points, where
+    # light-tail quadrature noise can make logpdf_batch return -Inf
     log_floor = log(sqrt(eps(Float64)))
-    return -sum(Base.Fix2(max, log_floor), logpdf_batch(d, data)) + beta_penalty
+    logpdfs = fft ? logpdf_fft(d, data) : logpdf_batch(d, data)
+    return -sum(Base.Fix2(max, log_floor), logpdfs) + beta_penalty
 end
 
+# Likelihood engine for a fit, chosen once at the starting point p0 so the
+# objective stays the same function throughout the optimization. One FFT
+# likelihood costs ~21 ns per FFT grid point (the fixed cost of building the
+# grid) plus ~13 ns per data point; the quadrature kernel costs ~60–100 ns per
+# data point (Apple M5, see docs/acceleration-research.md §4). So the FFT is
+# cheaper once the sample has at least a quarter as many points as the grid:
+# from ~500 points at α = 1.8 and ~2000 at α = 1.2–1.5. Shorter samples keep
+# the exact quadrature likelihood.
+fft_likelihood_cheaper(p0::AbstractVector{<:Real}, data::AbstractVector{Float64}) =
+    4 * length(data) >= stable_pdf_fft_gridsize(data, p0[1], p0[2], p0[3], p0[4])
+
 """
-    fitmlestable(x; x0 = fitcullstable(x)) -> (params, loglike, status)
+    fitmlestable(x; x0 = fitcullstable(x), likelihood = :auto)
+        -> (params, loglike, status, likelihood)
 
 Maximum-likelihood estimate of the stable parameters of the data `x`
-(`NaN`s are dropped), maximizing the exact `logpdf_batch` log-likelihood with
-Nelder–Mead (Optim.jl). The objective clamps parameters into the numerically
-supported region, so no explicit constraints are needed; benchmarked against
-a constrained interior-point solver, it reaches identical optima in
-comparable or less time on a 4-parameter problem this size. Returns a
-`NamedTuple` with the parameter vector `[μ, α, β, σ]`, the attained
-log-likelihood and a status `Symbol` (`:converged` / `:not_converged`). Falls
-back to the starting point if the optimizer fails to improve on it. The
+(`NaN`s are dropped), maximizing the log-likelihood with Nelder–Mead
+(Optim.jl). The objective clamps parameters into the numerically supported
+region, so no explicit constraints are needed; benchmarked against a
+constrained interior-point solver, it reaches identical optima in comparable
+or less time on a 4-parameter problem this size.
+
+`likelihood` picks the density used inside the optimization: `:batch` (the
+exact quadrature `logpdf_batch`), `:fft` (`logpdf_fft`), or `:auto` (the
+default), which takes the FFT once the sample is long enough for it to be
+cheaper (from ~500 points at `α ≈ 1.8`, ~2000 at `α ≈ 1.2–1.5`, judged at the
+starting point) and the quadrature otherwise. Both reach the same optimum to
+well within statistical error (α and β within ~2e-4, exact log-likelihood
+within ~5e-6); where `:auto` picks the FFT, fits of 750–10,000 points ran
+1.2–5.7x faster.
+
+Returns a `NamedTuple` with the parameter vector `[μ, α, β, σ]`, the attained
+log-likelihood (always the exact quadrature value), a status `Symbol`
+(`:converged` / `:not_converged`) and the likelihood used (`:batch` / `:fft`).
+Falls back to the starting point if the optimizer fails to improve on it. The
 stability index is restricted to `α ∈ [1.11, 2)` (the asymmetric cdf/pdf
 machinery needs `α ≥ 1.1`).
 """
 function fitmlestable(indata::AbstractVector{<:Real};
-                      x0::Union{Nothing, AbstractVector{<:Real}} = nothing)
+                      x0::Union{Nothing, AbstractVector{<:Real}} = nothing,
+                      likelihood::Symbol = :auto)
+    likelihood in (:auto, :batch, :fft) ||
+        throw(ArgumentError("likelihood must be :auto, :batch or :fft, got :$likelihood"))
     data = collect(Float64, filter(!isnan, indata))
     length(data) >= 5 ||
         throw(ArgumentError("MLE fitting requires at least 5 non-NaN observations"))
@@ -199,7 +229,9 @@ function fitmlestable(indata::AbstractVector{<:Real};
     p0 = [start[1], clamp(start[2], 1.111, 1.998), clamp(start[3], -0.99, 0.99),
           max(start[4], 1e-9)]
 
-    nll = Base.Fix2(negloglike, data)
+    use_fft = likelihood === :fft ||
+              (likelihood === :auto && fft_likelihood_cheaper(p0, data))
+    nll = p -> negloglike(p, data, use_fft)
     res = optimize(nll, p0, NelderMead(),
                    Optim.Options(f_reltol = 1e-10, iterations = 2000))
     phat = Optim.minimizer(res)
@@ -212,7 +244,8 @@ function fitmlestable(indata::AbstractVector{<:Real};
     phat[4] = max(phat[4], 1e-12)
 
     return (params = phat, loglike = -negloglike(phat, data),
-            status = Optim.converged(res) ? :converged : :not_converged)
+            status = Optim.converged(res) ? :converged : :not_converged,
+            likelihood = use_fft ? :fft : :batch)
 end
 
 function fit_mle(::Type{<:AlphaStable}, x::AbstractArray{<:Real})

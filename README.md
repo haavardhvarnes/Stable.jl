@@ -77,11 +77,16 @@ Outside these ranges a `DomainError` is thrown. All numerics run in `Float64`.
 
 - `fit_mle(AlphaStable, x)` / `fitstable(x)` — maximum likelihood: McCulloch's
   (1986) quantile estimator seeds a Nelder–Mead (Optim.jl) run maximizing the
-  exact quadrature-based log-likelihood; falls back to the McCulloch estimate
-  if the optimizer fails. Restricted to `α ∈ [1.11, 2)`.
+  log-likelihood; falls back to the McCulloch estimate if the optimizer fails.
+  Restricted to `α ∈ [1.11, 2)`. Short samples use the exact quadrature
+  likelihood. Once a sample is long enough for the FFT pdf to be cheaper
+  (from ~500 points at `α ≈ 1.8`, ~2000 at `α ≈ 1.2–1.5`), the fit uses the
+  FFT likelihood instead: 1.2–5.7x faster on 750–10,000 points, with α and β
+  within ~2e-4 of the quadrature fit.
 - `fitcullstable(x)` — the McCulloch quantile estimator alone (fast, consistent).
-- `fitmlestable(x)` — the underlying routine, returning
-  `(params, loglike, status)`.
+- `fitmlestable(x; likelihood = :auto)` — the underlying routine, returning
+  `(params, loglike, status, likelihood)`; `likelihood = :batch` or `:fft`
+  forces the choice. `loglike` is always the exact quadrature value.
 - `refitstable(d, x)` — warm-started refit.
 
 ## Batch evaluation

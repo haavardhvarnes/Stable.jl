@@ -169,3 +169,91 @@ The package's design (Ament–O'Neil-style precomputed generalized-Gauss rules +
 5. **Estimation moved into the cf domain.** Matsui–Sueishi (2022, preprint) show a projected-score estimator entirely in cf space reaches ~Cramér–Rao efficiency for α∈[1.0,1.6] with no density inversion at all — sidestepping every Fourier-inversion pathology (kink, tails, aliasing) rather than accelerating it.
 
 6. **The largest verified win here is not from the literature at all.** Loop-invariant hoisting plus portable SIMD transcendentals (SLEEF-class) on the *existing* 2018-style rule measured 7–20x on this machine — bigger than any algorithm swap we tested at equal accuracy. The 2015–2026 harmonic-analysis literature's main contribution to Stable.jl is (a) certifying what the FFT path can never do (item 1), (b) supplying the accuracy-first batch alternative when it matters (item 2), and (c) confirming that the region-switched hybrid the package already uses — now echoed by SciPy 1.9 (2022) and AUB-HTP (2026) — is the correct architecture.
+
+## 4. December 2026 addendum: FFTL.jl, and where `pdf_fft` time actually goes
+
+Measured on an Apple M5 (4 performance cores), Julia 1.13.0, one thread unless noted, against
+v0.4.0. Samples were `rand(d, N)`, so tail-series points appear in realistic proportions. The
+benchmark scripts were throwaway and are not kept in the repo. Prompted by
+[FFTL.jl](https://github.com/JuliaMath/FFTL.jl), a pure-Julia FFT (MIT, AbstractFFTs plans,
+FFTW.jl-compatible names) announced 2026-11-20.
+
+**Raw transform.** FFTL's unplanned `fft` beat FFTW.jl's by 1.2x at n = 8192 and 2x at 2^20.
+Part of the gap is that FFTW.jl's unplanned calls use `ESTIMATE` plans, which on this machine
+are ~2x slower than `MEASURE` for n ≥ 16k. With `-t 4` the gap at 2^20 grew to 3.5x, because
+FFTL threads by default and FFTW.jl does not. `brfft` showed the same pattern. The two agreed
+to ~4e-16 relative.
+
+**But the FFT was ≤ 10% of `pdf_fft`.** Stage breakdown of v0.4.0 for N = 10k, α = 1.2,
+β = -0.3 (n = 8192), 2.54 ms in total:
+
+| stage | time |
+|---|---|
+| tail loop (~90 `loggamma`/`sin` per tail point) | 1.87 ms |
+| cf grid | 0.32 ms |
+| spline build | 0.24 ms |
+| post-FFT twiddle | 0.04 ms |
+| FFT | 0.024 ms |
+
+Across α ∈ [0.6, 1.9] and N ∈ {1k, 10k, 100k} the FFT share was 0.1–10%. Swapping in FFTL
+alone moved the end-to-end time by 0.94–1.07x, i.e. noise.
+
+**What paid off** (all three in `stable_pdf_fft.jl`, output within 8e-13 of v0.4.0; all 867
+tests pass):
+
+1. Tail points use the hoisted `tail_series_coefficients` + `evalpoly` that the quadrature
+   kernel already had, instead of `stable_pdf_series_infinity`'s per-point `loggamma` loop.
+   This is the dominant win for N ≥ 10k.
+2. Hermitian half-spectrum. The cf of a real law has φ(-t) = conj φ(t), so it is sampled on
+   t = k·dt ≥ 0 only, with the left-edge shift g_lo folded into the location term. One
+   complex-to-real `brfft` then returns the density on the grid directly. This halves the cf
+   evaluations and removes both `cis` twiddle passes and the `real.()`.
+3. The spline is built over the body window plus 32 nodes, not over the aliasing pad, which
+   is never evaluated. The end-condition influence decays like 0.27^k, so 32 nodes put it
+   below rounding.
+
+Speedup over v0.4.0, single thread:
+
+| (α, β) | N = 1k | N = 10k | N = 100k |
+|---|---|---|---|
+| (1.9, 0) | 2.6x | 1.9x | 1.3x |
+| (1.5, 0.5) | 3.7x | 5.0x | 6.0x |
+| (1.2, -0.3) | 4.6x | 9.0x | 14.7x |
+| (0.95, 0.5) | 4.2x | 7.4x | 16.6x |
+| (0.8, 0.3) | 4.7x | 7.9x | 18.9x |
+| (0.6, 0.5) | 4.7x | 5.1x | 9.4x |
+
+With these in place, FFTL vs FFTW `brfft` was worth only 1.00–1.10x. The switch to FFTL was
+made for dependencies instead: it drops FFTW_jll (GPL), MKL_jll, IntelOpenMP_jll, oneTBB_jll
+and the LazyArtifacts/Pkg/LibCURL chain, taking the manifest from 128 to 108 packages. Costs:
+`using Stable` +0.07 s, first `pdf_fft` call +0.2 s (FFTL compiles kernels for a new chain),
+and ~25 s to precompile FFTL.
+
+**Remaining hot spots, not addressed:**
+
+- The cf grid now dominates at small α: n = 2^20 at α ≲ 0.6 means 2^19 `stablechar` calls,
+  ~20 ms. Hoisting `tan`/`σ^α` out of the scalar function, reusing one `log t` for both `t^α`
+  and the `expm1` term, and SIMD/threads should give several-fold.
+- **Resolved.** At exactly α = 1, β ≠ 0, every tail point with 50 < |s| ≤ 2000 ran an
+  adaptive `quadgk` on a highly oscillatory integrand: 0.14 ms at s = 60, 0.7 ms at 200,
+  130–145 ms at |s| = 300–1000. That was 2.9 s for 10k samples (125 such points) and 24 s for
+  100k. It was also less accurate than its `rtol = 1e-10` suggests (up to 2e-8 relative on
+  sampled points), and beyond |s| = 2000 the leading asymptote (1 + βs)/(π s²) was only ~1e-3
+  accurate. `alpha_one_skewed_tail_pdf` now rotates the contour to t = iu, which turns the
+  integrand into exp(-u(|s| + b log u))·sin((1 + βs)u), with b = 2βs/π: no oscillation, and
+  decay on a 1/|s| scale. For βs ≥ 0 the closing arc vanishes. For βs < 0 the rotated
+  integrand regrows past u = e^{|s|/|b|} ≥ e^{78}, so the path returns to the real axis at
+  height 100/|s| instead, at O(e^{-100}) relative cost; the formula is the same for both signs.
+  A fixed Gauss–Laguerre rule does not work: the t log t singularity at the origin limits it
+  to O(n^-3) convergence (6e-7 at n = 20, 1e-9 at n = 160). The double-exponential map
+  v = exp(τ − e^{−τ}) makes the integrand entire, and a 36-node trapezoidal rule then reaches
+  ≤ 7e-16 relative against 256-bit quadrature over 1,682 points with |s| ∈ [50, 1e153],
+  βs ∈ [−1, 1] (results below floatmin are within half a subnormal ulp). At
+  s ∈ {60, 200, 1000, −300, 1e4, 1e6} × β ∈ {±0.5, ±1} it is within 3.6e-16 of 256-bit
+  quadrature of Zolotarev's α = 1 integral, an independent oracle that matches 256-bit
+  quadrature of the original oscillatory integral to ~1e-32 wherever both were run
+  (|s| ≤ 1000). At βs = −1 (the Landau law's short tail)
+  it returns exactly 0, since the true density is below floatmin there. A tail point now costs
+  ~135 ns. `pdf_fft` at β = 0.5 takes 0.34 ms for 10k samples and 1.0 ms for 100k (the old
+  tail path took 2.2 s and 25.8 s on the same samples), in line with other α (0.8–2.6 ms for
+  100k at α = 0.95, 1.2 and 1.5). An α = 1 asymptotic expansion was not needed.

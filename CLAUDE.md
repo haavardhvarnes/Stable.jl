@@ -33,8 +33,13 @@ The numerics are a Julia port of Ament & O'Neil's *qastable* MATLAB code
   Manifest pins the maintainer's resolve; CI deletes it before instantiating.
 - Registered in the personal registry `haavardhvarnes/JuliaRegistry` (clone at
   `~/.julia/registries/JuliaRegistry`). To release a new version: bump `version` in
-  Project.toml, commit and push, then
-  `julia -e 'using LocalRegistry; register("."; registry = "JuliaRegistry", push = true)'`.
+  Project.toml, commit and push (a release is a Project.toml-only commit on main, no git tag),
+  then from the repo root run
+  `julia +1.12.6 -e 'using LocalRegistry; register(pwd(); registry = "JuliaRegistry", push = true)'`.
+  Pass `pwd()`, not `"."`: LocalRegistry 0.5 reads a one-component string as a package name
+  (`Unknown package .`). `+1.12.6` because LocalRegistry is only installed in that Julia's
+  global environment; to release with another version, first run `Pkg.add("LocalRegistry")`
+  in it.
 
 ## Supported parameter ranges (throw `DomainError` outside)
 

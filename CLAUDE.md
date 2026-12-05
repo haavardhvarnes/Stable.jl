@@ -85,8 +85,13 @@ Distributions.jl interface:
    stable phase rewrite `s·t + ζ·t·expm1((α-1)·log t)`, see the pdf_fft testset).
 3. **Fitting** — `fit.jl`: `fitcullstable` (McCulloch quantile estimator; his ζ **is** the S0
    location, so it is returned as μ directly) seeds `fitmlestable` (Optim.jl **Nelder–Mead**
-   maximizing the **exact `logpdf_batch` log-likelihood**; the objective clamps parameters into
-   the supported region so no explicit constraints are needed). Falls back to the McCulloch
+   maximizing the log-likelihood; the objective clamps parameters into the supported region so
+   no explicit constraints are needed). The likelihood is chosen **once per fit, at the
+   starting point** (`likelihood = :auto`; `:batch`/`:fft` force it): the exact `logpdf_batch`
+   for short samples, `logpdf_fft` once `4·n ≥` the FFT grid size (`fft_likelihood_cheaper`,
+   via `stable_pdf_fft_gridsize`), where the FFT's fixed grid cost is outweighed by its lower
+   per-point cost. Switching per call would make the objective discontinuous mid-search. The
+   reported `loglike` is always the exact `logpdf_batch` value. Falls back to the McCulloch
    estimate if the optimizer fails or worsens the likelihood. `fit_mle(AlphaStable, x)` /
    `fitstable` / `refitstable` wrap it.
 
@@ -101,8 +106,8 @@ attempting further speedups — it documents which approaches were refuted and w
   `mean = μ + σζ` for α > 1; the α = 2 branches use variance 2σ²; the symmetric cdf takes the
   complement in the deep left tail; McCulloch μ is not converted to S1.
 - Unsupported (α, β) regions throw `DomainError` (the older sibling code printed and returned
-  NaN); the fitting objective avoids them by clamping α into [1.1, 2] before calling
-  `logpdf_batch`. `pdf_fft` has no range restriction.
+  NaN); the fitting objective avoids them by clamping α into [1.1, 2] before evaluating the
+  likelihood. `pdf_fft` has no range restriction.
 - Vectorized `pdf(d, xs)`/`logpdf(d, xs)` methods were dropped — use broadcasting
   (`pdf.(d, xs)`) or `pdf_fft`/`logpdf_fft` for large batches. The batch `quantile` method was
   kept because it is a genuinely different (grid) algorithm.

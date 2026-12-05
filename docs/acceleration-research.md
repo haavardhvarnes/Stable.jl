@@ -257,3 +257,30 @@ and ~25 s to precompile FFTL.
   ~135 ns. `pdf_fft` at β = 0.5 takes 0.34 ms for 10k samples and 1.0 ms for 100k (the old
   tail path took 2.2 s and 25.8 s on the same samples), in line with other α (0.8–2.6 ms for
   100k at α = 0.95, 1.2 and 1.5). An α = 1 asymptotic expansion was not needed.
+
+**Fitting with the FFT likelihood (after v0.4.1).** Fitting had used the quadrature
+`logpdf_batch` since v0.3.0. A fit is 96–100% likelihood calls (Nelder–Mead makes 250–490 of
+them), so a cheaper likelihood speeds it up directly. One FFT likelihood call costs ~21 ns per
+FFT grid point (the fixed cost of building the grid) plus ~13 ns per data point. The quadrature
+kernel costs ~55–100 ns per data point and has no fixed cost. Measured per call at the true
+parameters, the FFT was 0.2–0.6x as fast at n = 250, 1.8–4.7x faster at 4000 and 4–9x faster
+at 20,000. The break-even is about a quarter of the grid size: ~500 points at α = 1.8 (2048-point
+grid) and ~2000 at α = 1.2–1.5 (4096–8192 points).
+
+`fitmlestable(x; likelihood = :auto)` therefore picks the FFT when `4·n ≥` the grid size at the
+McCulloch starting point. The choice is made once, so the objective is one function for the
+whole search. Against v0.4.1, on synthetic series with σ = 0.01 and β = 0.2:
+
+| α | n = 252 | 750 | 1500 | 2500 | 5000 | 10,000 |
+|---|---|---|---|---|---|---|
+| 1.3 | batch, 1.00x | batch, 0.99x | batch, 0.99x | FFT, 1.22x | FFT, 1.98x | FFT, 3.23x |
+| 1.5 | batch, 1.00x | batch, 1.00x | FFT, 1.31x | FFT, 2.06x | FFT, 3.16x | FFT, 4.19x |
+| 1.7 | batch, 0.97x | batch, 1.00x | FFT, 2.29x | FFT, 2.05x | FFT, 4.10x | FFT, 4.73x |
+| 1.85 | batch, 0.99x | FFT, 1.17x | FFT, 2.20x | FFT, 2.80x | FFT, 4.37x | FFT, 5.74x |
+
+Where the batch likelihood is kept, results are bitwise identical to v0.4.1. Where the FFT is
+used, α and β moved by at most 2e-4 (β is the least identified near α = 2). The exact
+log-likelihood at the new optimum was 2e-7 to 5e-6 lower, far inside statistical error. Nelder–Mead
+needed the same number of calls with either likelihood. Fits run under `Threads.@threads`
+reproduce serial fits exactly: FFTL stays single-threaded below 2^15 points, and every grid in
+the fitting range α ∈ [1.1, 2] is smaller than that.

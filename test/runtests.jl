@@ -286,11 +286,46 @@ using Statistics
             dt = AlphaStable(0.0, aa, 0.5, 1.0)
             @test pdf_fft(dt, [5000.0])[1] ≈ band_tail_oracle(5000.0, aa, 0.5) rtol = 1e-6
         end
-        # exactly α = 1 with β ≠ 0: dedicated tail handling (asymptote beyond
-        # |s| = 2000, ~1e-3 relative)
+        # exactly α = 1 with β ≠ 0: points beyond the |s| = 50 FFT window use
+        # the 36-node rotated-contour rule of alpha_one_skewed_tail_pdf (~1e-15
+        # relative), which replaced an adaptive quadgk on the oscillatory
+        # integrand (up to ~0.15 s per point) and a ~1e-3 asymptote beyond
+        # |s| = 2000
         d1 = AlphaStable(0.0, 1.0, 0.5, 1.0)
-        @test pdf_fft(d1, [5000.0])[1] ≈ 1.5 / (pi * 5000.0^2) rtol = 1e-2
-        @test pdf_fft(d1, [100.0])[1] ≈ band_tail_oracle(100.0, 1.0, 0.5) rtol = 1e-6
+        @test pdf_fft(d1, [5000.0])[1] ≈ 1.5 / (pi * 5000.0^2) rtol = 1e-2   # leading asymptote
+        for (s, bb) in [(100.0, 0.5), (60.0, 0.5), (-80.0, 0.5), (-100.0, -1.0), (55.0, 1.0)]
+            @test pdf_fft(AlphaStable(0.0, 1.0, bb, 1.0), [s])[1] ≈
+                  band_tail_oracle(s, 1.0, bb) rtol = 1e-10
+        end
+        # far-tail references: 256-bit quadrature of Zolotarev's α = 1 integral,
+        # which matches 256-bit quadrature of the oscillatory Fourier integral
+        # to ~1e-32 wherever both were run (|s| ≤ 1000)
+        a1_refs = [(60.0, 0.5, 0.0001370996527229052), (60.0, -0.5, 4.274971767188785e-5),
+                   (60.0, 1.0, 0.0001890360190004144), (200.0, 0.5, 1.2103702130247261e-5),
+                   (200.0, -0.5, 3.923931503701342e-6), (200.0, 1.0, 1.6365318709234497e-5),
+                   (1000.0, 0.5, 4.792876473859202e-7), (1000.0, -0.5, 1.585500548815672e-7),
+                   (1000.0, 1.0, 6.414934748552863e-7), (-300.0, 0.5, 1.7505612789629002e-6),
+                   (-300.0, -0.5, 5.3592152809976666e-6), (-300.0, -1.0, 7.218696437831841e-6),
+                   (1e4, 0.5, 4.777168222832026e-9), (1e4, -0.5, 1.5907100293164944e-9),
+                   (1e4, 1.0, 6.372920030738634e-9), (1e6, 0.5, 4.774687482163897e-13),
+                   (1e6, -0.5, 1.591536367932189e-13), (1e6, 1.0, 6.366302229376013e-13)]
+        for (s, bb, ref) in a1_refs
+            @test pdf_fft(AlphaStable(0.0, 1.0, bb, 1.0), [s])[1] ≈ ref rtol = 1e-12
+        end
+        # the short tail (1 + βs = 0, e.g. the Landau law's left tail) is
+        # doubly-exponentially small: exactly 0 before pdf_fft's floor
+        for (s, bb) in [(60.0, -1.0), (-300.0, 1.0), (1e6, -1.0)]
+            @test Stable.alpha_one_skewed_tail_pdf(s, bb) == 0.0
+        end
+        @test Stable.alpha_one_skewed_tail_pdf(-Inf, 0.5) == 0.0
+        # μ, σ standardization on the way in
+        @test pdf_fft(AlphaStable(2.0, 1.0, -0.5, 3.0), [2.0 - 3e4])[1] ≈
+              Stable.alpha_one_skewed_tail_pdf(-1e4, -0.5) / 3.0 rtol = 1e-14
+        # loose time bound: 100k samples (~1.3% beyond the window) took ~24 s
+        # with the adaptive quadgk
+        xs1 = rand(Xoshiro(1), d1, 100_000)
+        pdf_fft(d1, xs1)
+        @test (@elapsed pdf_fft(d1, xs1)) < 1.0
         # small α: documented ~1e-6 body accuracy holds down to α = 0.5
         for (aa, bb) in [(0.5, 0.0), (0.7, 0.5)]
             ds = AlphaStable(0.0, aa, bb, 1.0)

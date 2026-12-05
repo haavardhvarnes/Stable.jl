@@ -71,7 +71,10 @@ Distributions.jl interface:
    batch API `pdf_batch`/`logpdf_batch`/`cdf_batch` (quadrature accuracy). `stable_pdf_fft.jl`
    holds `stablechar` (single source of truth for `cf`), the FFT batch pdf
    (`pdf_fft`/`logpdf_fft`: body window between the tail thresholds, cf-decay-sized grid,
-   ~1e-6 body accuracy, series tails — the only path covering α ∈ (0.9, 1.1) with β ≠ 0), and
+   ~1e-6 body accuracy, series tails — the only path covering α ∈ (0.9, 1.1) with β ≠ 0; the
+   cf is sampled on t ≥ 0 only, with the grid shift folded into its location term, and
+   inverted by one complex-to-real FFTL `brfft`; tail points use the kernel's hoisted
+   `tail_series_coefficients`; the spline is built over the body window only), and
    `stdstable_pdf_quad`, an independent QuadGK/Nolan-integral pdf used as the test oracle
    (itself fragile near α = 1 — the reliable oracle there is direct cf inversion with the
    stable phase rewrite `s·t + ζ·t·expm1((α-1)·log t)`, see the pdf_fft testset).
@@ -93,8 +96,8 @@ attempting further speedups — it documents which approaches were refuted and w
   `mean = μ + σζ` for α > 1; the α = 2 branches use variance 2σ²; the symmetric cdf takes the
   complement in the deep left tail; McCulloch μ is not converted to S1.
 - Unsupported (α, β) regions throw `DomainError` (the older sibling code printed and returned
-  NaN); the fitting objective avoids them by clamping and using `pdf_fft`, which has no range
-  restriction.
+  NaN); the fitting objective avoids them by clamping α into [1.1, 2] before calling
+  `logpdf_batch`. `pdf_fft` has no range restriction.
 - Vectorized `pdf(d, xs)`/`logpdf(d, xs)` methods were dropped — use broadcasting
   (`pdf.(d, xs)`) or `pdf_fft`/`logpdf_fft` for large batches. The batch `quantile` method was
   kept because it is a genuinely different (grid) algorithm.
@@ -103,6 +106,13 @@ attempting further speedups — it documents which approaches were refuted and w
   and was swapped to Optim.jl Nelder–Mead in v0.4.0: identical optima on all benchmark
   datasets, ~45 fewer dependencies, no binary solver artifacts (see the docstring of
   `fitmlestable`).
+- FFTW was replaced by FFTL (pure-Julia, MIT, AbstractFFTs plans) in December 2026, for
+  dependencies rather than speed: the FFT is ≤ 10% of `pdf_fft`'s time, so the swap alone
+  measured 0.94–1.07x, but it drops the GPL FFTW binary and the MKL/LazyArtifacts chain
+  (manifest 128 → 108 packages). The 1.3–19x `pdf_fft` speedup of the same change came from
+  the tail, cf-grid and spline rewrites (see `docs/acceleration-research.md` §4). FFTL was
+  one month old (v0.3.5) at the switch; if it ever misbehaves, `brfft` from FFTW.jl is a
+  one-line swap back (same name, signature and scaling).
 - `test/MonthRolling.csv` is legacy sample data for manual experiments; the test suite does not
   use it.
 

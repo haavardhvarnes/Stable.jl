@@ -1,7 +1,8 @@
 # FFT-based evaluation of the stable pdf on a vector of points, by numerical
 # inversion of the characteristic function (Witkovsky; Carr & Madan;
-# Borak, Härdle & Weron). Fast for large batches, e.g. inside likelihood
-# evaluations — see logpdf_fft / negloglike.
+# Borak, Härdle & Weron). Fast for large batches — see pdf_fft / logpdf_fft.
+# The transform is FFTL's brfft (pure Julia; replaced FFTW, see
+# docs/acceleration-research.md for the measurements behind this design).
 #
 # References:
 # - https://www.researchgate.net/publication/281465412 (Witkovsky)
@@ -63,6 +64,15 @@ function stable_pdf_fft(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
         lower = -tail_series_threshold(α, -ζ, n_inf)
     end
 
+    # x-independent tail-series coefficients (as in StableQuadKernel), so a
+    # tail point costs one evalpoly instead of ~90 loggamma/sin calls
+    if alpha_one_skewed
+        c_up = c_lo = Float64[]
+    else
+        c_up = tail_series_coefficients(α, β, n_inf; cdf = false)
+        c_lo = β == 0.0 ? c_up : tail_series_coefficients(α, -β, n_inf; cdf = false)
+    end
+
     out = Vector{Float64}(undef, length(x))
     body_idx = Int[]
     body_s = Float64[]
@@ -70,10 +80,10 @@ function stable_pdf_fft(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
         s = (Float64(xi) - μ) / σ
         if s > upper
             out[i] = (alpha_one_skewed ? alpha_one_skewed_tail_pdf(s, β) :
-                      stable_pdf_series_infinity(s, α, β, n_inf)) / σ
+                      tail_pdf_eval(c_up, s, α, ζ)) / σ
         elseif s < lower
             out[i] = (alpha_one_skewed ? alpha_one_skewed_tail_pdf(s, β) :
-                      stable_pdf_series_infinity(-s, α, -β, n_inf)) / σ
+                      tail_pdf_eval(c_lo, -s, α, -ζ)) / σ
         else
             push!(body_idx, i)
             push!(body_s, s)
@@ -98,17 +108,26 @@ function stable_pdf_fft(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
         n = clamp(nextpow(2, ceil(Int, span / dx_target)), 1024, 1 << 20)
         dx = span / n
         dt = 2 * pi / span
-        T = n / 2 * dt
         g_lo = w_lo - pad
 
-        j = 0:(n - 1)
-        t = -T .+ j .* dt
-        phi = cis.(-dt * g_lo .* j) .* stablechar.(t, 0.0, α, β, 1.0)
-        sk = g_lo .+ j .* dx
-        pdfk = real.(dt / (2 * pi) .* cis.(T .* sk) .* fft(phi))
+        # The density is real, so its cf is Hermitian (φ(-t) = conj φ(t)): sample
+        # it on t = k·dt ≥ 0 only and let a complex-to-real FFT supply the
+        # negative half. The shift to the grid's left edge g_lo is folded into
+        # the cf's location term, so the output index m is the point
+        # g_lo + m·dx directly, with no twiddle factors before or after.
+        psi = conj.(stablechar.((0:(n ÷ 2)) .* dt, -g_lo, α, β, 1.0))
+        pdfk = brfft(psi, n)
 
-        itp = Interpolations.scale(interpolate(pdfk, BSpline(Cubic(Line(OnGrid())))),
-                                   range(g_lo; step = dx, length = n))
+        # the spline is only evaluated inside the body window, so build it there
+        # (plus 32 nodes, past which the end conditions' influence, ~0.27^k, is
+        # below rounding), not over the aliasing padding
+        i_lo = max(1, floor(Int, (w_lo - g_lo) / dx) + 1 - 32)
+        i_hi = min(n, ceil(Int, (w_hi - g_lo) / dx) + 1 + 32)
+        seg = pdfk[i_lo:i_hi]
+        seg .*= dt / (2 * pi)
+        itp = Interpolations.scale(interpolate(seg, BSpline(Cubic(Line(OnGrid())))),
+                                   range(g_lo + (i_lo - 1) * dx; step = dx,
+                                         length = length(seg)))
         for (b, s) in enumerate(body_s)
             out[body_idx[b]] = itp(s) / σ
         end
@@ -121,16 +140,52 @@ function stable_pdf_fft(x::AbstractVector{<:Real}, mu::Real, alfa::Real,
     return out
 end
 
-# Pdf for α = 1 with β ≠ 0 outside the FFT window: adaptive inversion of the
-# α = 1 characteristic function for moderate |s|, and the leading tail
-# asymptote (1 ± β)/(π s²) beyond |s| = 2000 (relative accuracy ~1e-3 there).
+# Nodes v, exact log v and weights of a 36-point trapezoidal rule (step 1/5,
+# τ ∈ [-3.2, 3.8]) for ∫_0^∞ e^{-v} H(v) dv under Takahasi & Mori's
+# double-exponential map for exponentially decaying half-line integrands,
+# v = exp(τ - e^{-τ}). Used by alpha_one_skewed_tail_pdf.
+const A1_TAIL_V, A1_TAIL_LOGV, A1_TAIL_W = let h = 0.2, τ = h .* (-16:19)
+    lv = τ .- exp.(-τ)
+    v = exp.(lv)
+    (v, lv, h .* v .* exp.(-v) .* (1 .+ exp.(-τ)))
+end
+
+# Pdf at exactly α = 1 with β ≠ 0 beyond the FFT window (|s| > 50): ~1e-15
+# relative accuracy in ~140 ns. With a = |s| and βs = ±β (reflection
+# f(-s; 1, β) = f(s; 1, -β)), inverting stablechar gives
+#     f(s) = (1/π) Re ∫_0^∞ exp(-t + i(a t + b t log t)) dt,   b = (2/π) βs,
+# which oscillates ~6a times before e^{-t} decays (adaptive quadgk on it took
+# up to ~0.15 s per point). Rotating the path to t = i u, where e^{iat} decays,
+# removes the oscillation:
+#     f(s) = (1/π) ∫_0^∞ exp(-u (a + b log u)) sin((1 + βs) u) du.
+# For βs ≥ 0 the closing arc vanishes. For βs < 0 the rotated integrand grows
+# again once u > e^{a/|b|} ≥ e^{78}, so the path instead returns to the real
+# axis along Im t = U = 100/a. That leg is O(e^{-aU}) times (1 + βs), since at
+# βs = -1 (where the rotated integral is exactly 0) the true density is
+# doubly-exponentially small, so it is negligible relative to f and one
+# formula serves both signs. With u = v/a,
+#     f(s) = 1/(π a) ∫_0^∞ e^{-v} exp(ε v (log a - log v)) sin(κ v) dv,
+#     ε = b/a, κ = (1 + βs)/a.
+# The integrand is e^{-v} times a mild perturbation of κv, except for a v log v
+# singularity at v = 0 that limits Gauss–Laguerre to O(n^-3) convergence
+# (1e-9 at n = 160). Under the double-exponential map the integrand is entire
+# in τ and the 36-node rule converges geometrically: ≤ 7e-16 relative against
+# 256-bit quadrature for all a ≥ 50 (≤ 5e-16 down to a = 10; the rule fails
+# for a ≲ 2). At βs = -1 (the Landau law's short tail) 1 + βs is exactly 0
+# (Sterbenz), so the result is 0; the true density is below floatmin there.
 function alpha_one_skewed_tail_pdf(s::Float64, β::Float64)
-    sa = abs(s)
-    βs = s >= 0 ? β : -β    # reflection: f(-s; 1, β) = f(s; 1, -β)
-    sa > 2000.0 && return (1 + βs) / (pi * sa^2)
-    f(t) = t == 0.0 ? 1.0 : cos(sa * t + βs * (2 / pi) * t * log(t)) * exp(-t)
-    int, _ = quadgk(f, 0.0, 40.0; rtol = 1e-10, atol = 1e-300)
-    return int / pi
+    a = abs(s)
+    isinf(a) && return 0.0
+    βs = s >= 0 ? β : -β
+    ε = (2 / pi) * βs / a
+    κ = (1 + βs) / a
+    L = log(a)
+    acc = 0.0
+    @inbounds for k in eachindex(A1_TAIL_W)
+        v = A1_TAIL_V[k]
+        acc += A1_TAIL_W[k] * exp(ε * v * (L - A1_TAIL_LOGV[k])) * sin(κ * v)
+    end
+    return acc / (pi * a)
 end
 
 # Adaptive-quadrature pdf based on Nolan's integral representation

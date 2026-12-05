@@ -10,7 +10,7 @@
 module Stable
 
 using Distributions
-using FFTW
+using FFTL: brfft
 using Interpolations
 using LoopVectorization
 using Optim

@@ -373,8 +373,9 @@ supported.
 Accuracy: ~1e-6 absolute in the body and exact relative tails for `α ≥ 0.5`;
 degrades below `α = 0.5` (percent level by `α ≈ 0.4`) because the cf decay
 `exp(-t^α)` outgrows any feasible uniform grid. At exactly `α = 1` with
-`β ≠ 0` the far tails (standardized `|s| > 2000`) use the leading asymptote,
-accurate to ~1e-3 relative.
+`β ≠ 0` the tails beyond the FFT window (standardized `|s| > 50`) use a
+fixed 36-node rule on a rotated integration path, accurate to ~1e-15
+relative.
 """
 pdf_fft(d::AlphaStable, x::AbstractVector{<:Real}) =
     stable_pdf_fft(x, params(d)...)
